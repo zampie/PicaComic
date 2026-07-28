@@ -62,8 +62,31 @@ class _JmSettingsState extends State<JmSettings> {
             onChange: (i){
               appdata.settings[37] = i.toString();
               appdata.updateSettings();
+              JmNetwork().refreshImgHost();
             },
           ),
+        ),
+        ListTile(
+          leading: const Icon(Icons.refresh),
+          title: Text("刷新线路".tl),
+          subtitle: Text("从服务器获取最新可用域名".tl),
+          onTap: () async {
+            showToast(message: "刷新中...".tl);
+            await JmNetwork().refreshApiDomains();
+            await JmNetwork().refreshImgHost();
+            JmNetwork().loginFromAppdata();
+            showToast(
+                message: "当前线路: ".tl + JmNetwork.apiDomains.join(", "));
+          },
+        ),
+        ListTile(
+          leading: const Icon(Icons.dns),
+          title: Text("自定义 API 域名".tl),
+          subtitle: Text(
+              appdata.settings[56] == "https://18comic.vip" || appdata.settings[56].isEmpty
+                  ? "未设置".tl
+                  : appdata.settings[56]),
+          onTap: () => changeDomain(context),
         ),
       ],
     );

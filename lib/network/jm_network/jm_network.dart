@@ -81,23 +81,74 @@ class JmNetwork {
 
   static JmNetwork? cache;
 
-  static const urls = <String>[
-    "https://www.jmeadpoolcdn.one",
-    "https://www.jmeadpoolcdn.life",
-    "https://www.jmapiproxyxxx.one",
-    "https://www.jmfreedomproxy.xyz"
+  /// 禁漫的 API 域名会周期性轮换. [fallbackServers] 是内置兜底域名,
+  /// [apiDomains] 会在启动时被 [refreshApiDomains] 用域名服务器返回的最新域名覆盖.
+  /// 注意: 域名不带 "https://" 前缀, 由 [baseUrl] 拼接时补上.
+  static const fallbackServers = <String>[
+    "www.cdntwice.org",
+    "www.cdnsha.org",
+    "www.cdnaspa.cc",
+    "www.cdnntr.cc",
   ];
 
-  String get baseUrl => urls[int.parse(appdata.settings[17])];
+  static List<String> apiDomains = List.of(fallbackServers);
+
+  /// 域名列表服务器地址, 返回经 [_domainSecret] 加密的域名列表.
+  static const _domainServer =
+      "https://rup4a04-c02.tos-cn-hongkong.bytepluses.com/newsvr-2025.txt";
+
+  static const _domainSecret = "diosfjckwpqpdfjkvnqQjsik";
+
+  /// 设置项 56 的默认值(禁漫官网域名). 用户在设置页填入自定义 API 域名后,
+  /// 该值会被覆盖, 此时把它作为最高优先级的线路插入 [apiDomains] 首位.
+  static const _defaultWebDomain = "https://18comic.vip";
+
+  /// 用户自定义的 API 域名(设置项 56), 无有效自定义时返回 null.
+  static String? get _customDomain {
+    var v = appdata.settings[56];
+    if (v.isEmpty || v == _defaultWebDomain) return null;
+    return v.replaceFirst("https://", "").replaceFirst("http://", "");
+  }
+
+  /// 当前可用的线路列表: 自定义域名(若有)置于首位.
+  List<String> get availableDomains {
+    var custom = _customDomain;
+    if (custom != null && !apiDomains.contains(custom)) {
+      return [custom, ...apiDomains];
+    }
+    return apiDomains;
+  }
+
+  String get baseUrl {
+    var domains = availableDomains;
+    var i = (int.tryParse(appdata.settings[17]) ?? 0)
+        .clamp(0, domains.length - 1);
+    return "https://${domains[i]}";
+  }
+
+  /// 通用请求头(与 Venera jm.js baseHeaders 对齐), 用于不走签名的请求(如域名服务器).
+  static const baseHeaders = <String, String>{
+    "Accept": "*/*",
+    "Accept-Language": "zh-CN,zh;q=0.9,en-US;q=0.8,en;q=0.7",
+    "Origin": "https://localhost",
+    "Referer": "https://localhost/",
+    "Sec-Fetch-Dest": "empty",
+    "Sec-Fetch-Mode": "cors",
+    "Sec-Fetch-Site": "cross-site",
+  };
 
   static const kJmSecret = '185Hcomic3PAPP7R';
 
   bool _performingLogin = false;
 
   ///解密数据
-  static String convertData(String input, int time) {
-    //key为时间+18comicAPPContent的md5结果
-    var key = md5.convert(const Utf8Encoder().convert("$time$kJmSecret"));
+  static String convertData(String input, int time) =>
+      convertDataWithSecret(input, "$time$kJmSecret");
+
+  ///使用指定密钥解密数据(AES-ECB, key 为密钥的 md5 十六进制字符串)
+  static String convertDataWithSecret(String input, String secret) {
+    //key为密钥的md5结果
+    var key = md5.convert(const Utf8Encoder().convert(secret));
     BlockCipher cipher = ECBBlockCipher(AESEngine())
       ..init(false, KeyParameter(const Utf8Encoder().convert(key.toString())));
     //先将数据进行base64解码
@@ -109,19 +160,76 @@ class JmNetwork {
       offset += cipher.processBlock(data, offset, paddedPlainText, offset);
     }
     //将得到的数据进行Utf8解码
-    var res = const Utf8Decoder().convert(paddedPlainText);
-    //得到的数据在末尾有一些乱码
-    int i = res.length - 1;
-    for (; i >= 0; i--) {
-      if (res[i] == '}' || res[i] == ']') {
+    var res = const Utf8Decoder(allowMalformed: true).convert(paddedPlainText);
+    //得到的数据首尾可能有一些乱码, 截取首个 { 或 [ 到末个 } 或 ] 之间
+    int start = 0;
+    for (; start < res.length; start++) {
+      if (res[start] == '{' || res[start] == '[') {
         break;
       }
     }
-    return res.substring(0, i + 1);
+    int end = res.length - 1;
+    for (; end > start; end--) {
+      if (res[end] == '}' || res[end] == ']') {
+        break;
+      }
+    }
+    return res.substring(start, end + 1);
   }
 
   Future<void> init() async {
+    // 后台刷新线路与图片 host, 不阻塞启动(apiDomains 已有内置兜底域名可用).
+    refreshApiDomains().then((_) => refreshImgHost());
     loginFromAppdata();
+  }
+
+  /// 从域名服务器拉取最新 API 域名并覆盖 [apiDomains]. 任何异常都回退到内置域名.
+  Future<void> refreshApiDomains() async {
+    try {
+      await setNetworkProxy();
+      var dio = logDio(BaseOptions(
+        headers: baseHeaders,
+        responseType: ResponseType.plain,
+        connectTimeout: const Duration(seconds: 6),
+        receiveTimeout: const Duration(seconds: 6),
+      ));
+      var res = await dio.get<String>(_domainServer);
+      if (res.statusCode != 200 || res.data == null || res.data!.isEmpty) {
+        throw Exception("Empty domain data");
+      }
+      var json = const JsonDecoder()
+          .convert(convertDataWithSecret(res.data!, _domainSecret));
+      var servers = (json["Server"] as List?)
+          ?.map((e) => e.toString())
+          .where((e) => e.isNotEmpty)
+          .take(4)
+          .toList();
+      if (servers != null && servers.isNotEmpty) {
+        apiDomains = servers;
+      }
+    } catch (e) {
+      LogManager.addLog(
+          LogLevel.warning, "JM", "refreshApiDomains failed, using built-in: $e");
+      apiDomains = List.of(fallbackServers);
+    }
+  }
+
+  /// 从 /setting 接口获取当前图片 CDN host 并写入 [jmImgHostOverride].
+  Future<void> refreshImgHost() async {
+    try {
+      var index = int.tryParse(appdata.settings[37]) ?? 0;
+      var res = await get("$baseUrl/setting?app_img_shunt=$index&express=",
+          expiredTime: CacheExpiredTime.no);
+      if (!res.error && res.data is Map && res.data["img_host"] != null) {
+        var host = res.data["img_host"].toString();
+        if (host.isNotEmpty) {
+          jmImgHostOverride =
+              host.startsWith("http") ? host : "https://$host";
+        }
+      }
+    } catch (e) {
+      LogManager.addLog(LogLevel.warning, "JM", "refreshImgHost failed: $e");
+    }
   }
 
   ///get请求, 返回Json数据中的data
